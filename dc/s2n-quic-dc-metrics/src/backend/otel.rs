@@ -50,6 +50,7 @@
 //! The `aggregation` convention string is mapped to OTLP data-point attributes:
 //! - `"Variant|ect0"` → `{variant="ect0"}`
 //! - `"Task|foo"` → `{task="foo"}`
+//! - `"kind|fixture,outcome|finished"` → `{kind="fixture", outcome="finished"}`
 //! - `"bare_string"` → `{aggregation="bare_string"}`
 
 use crate::{
@@ -376,10 +377,16 @@ fn aggregation_attrs(aggregation: Option<&Arc<str>>) -> Vec<proto::KeyValue> {
     let Some(agg) = aggregation.map(|a| a.as_ref()).filter(|a| !a.is_empty()) else {
         return Vec::new();
     };
-    match agg.split_once('|') {
-        Some((kind, value)) => vec![string_kv(kind.to_ascii_lowercase().as_str(), value)],
-        None => vec![string_kv("aggregation", agg)],
-    }
+    crate::AggregationTags::parse(agg)
+        .iter()
+        .map(|tag| {
+            if tag.key.is_empty() {
+                string_kv("aggregation", tag.value)
+            } else {
+                string_kv(&tag.key.to_ascii_lowercase(), tag.value)
+            }
+        })
+        .collect()
 }
 
 fn string_kv(key: &str, value: &str) -> proto::KeyValue {
@@ -576,14 +583,13 @@ mod proto {
     /// `opentelemetry.proto.metrics.v1.NumberDataPoint`
     #[derive(Clone, prost::Message)]
     pub struct NumberDataPoint {
-        #[prost(message, repeated, tag = "1")]
+        #[prost(message, repeated, tag = "7")]
         pub attributes: Vec<KeyValue>,
-        #[prost(uint64, tag = "2")]
+        #[prost(fixed64, tag = "2")]
         pub start_time_unix_nano: u64,
-        #[prost(uint64, tag = "3")]
+        #[prost(fixed64, tag = "3")]
         pub time_unix_nano: u64,
-        /// Tags 4 (`as_double`) and 6 (`as_int`). Note: `as_int` is `sint64` (zigzag-encoded)
-        /// in the OTLP proto, hence `#[prost(sint64)]`.
+        /// Tags 4 (`as_double`) and 6 (`as_int`).
         #[prost(oneof = "NumberValue", tags = "4, 6")]
         pub value: Option<NumberValue>,
     }
@@ -593,36 +599,35 @@ mod proto {
     pub enum NumberValue {
         #[prost(double, tag = "4")]
         AsDouble(f64),
-        /// Zigzag-encoded `sint64` — must use `#[prost(sint64)]`, not `int64`.
-        #[prost(sint64, tag = "6")]
+        #[prost(sfixed64, tag = "6")]
         AsInt(i64),
     }
 
     /// `opentelemetry.proto.metrics.v1.HistogramDataPoint`
     #[derive(Clone, prost::Message)]
     pub struct HistogramDataPoint {
-        #[prost(message, repeated, tag = "1")]
+        #[prost(message, repeated, tag = "9")]
         pub attributes: Vec<KeyValue>,
-        #[prost(uint64, tag = "2")]
+        #[prost(fixed64, tag = "2")]
         pub start_time_unix_nano: u64,
-        #[prost(uint64, tag = "3")]
+        #[prost(fixed64, tag = "3")]
         pub time_unix_nano: u64,
-        #[prost(uint64, tag = "4")]
+        #[prost(fixed64, tag = "4")]
         pub count: u64,
         /// `optional double` in proto3; omitted when the histogram is empty.
         #[prost(double, optional, tag = "5")]
         pub sum: Option<f64>,
         /// N counts for N-1 `explicit_bounds` + 1 overflow bucket.
-        #[prost(uint64, repeated, tag = "6")]
+        #[prost(fixed64, repeated, tag = "6")]
         pub bucket_counts: Vec<u64>,
         /// N-1 explicit upper bounds defining N buckets.
         #[prost(double, repeated, tag = "7")]
         pub explicit_bounds: Vec<f64>,
         /// `optional double`; omitted when the histogram is empty.
-        #[prost(double, optional, tag = "9")]
+        #[prost(double, optional, tag = "11")]
         pub min: Option<f64>,
         /// `optional double`; omitted when the histogram is empty.
-        #[prost(double, optional, tag = "11")]
+        #[prost(double, optional, tag = "12")]
         pub max: Option<f64>,
     }
 
@@ -1039,5 +1044,67 @@ mod tests {
 
         assert_eq!(val(&first), 1);
         assert_eq!(val(&second), 2);
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn numeric_points_match_official_otlp() {
+        // These fixtures were generated with the official opentelemetry-proto 0.31
+        // types, independently of the field definitions in this module.
+        let attributes = vec![string_kv("kind", "x")];
+        let number = proto::NumberDataPoint {
+            attributes: attributes.clone(),
+            start_time_unix_nano: 1,
+            time_unix_nano: 2,
+            value: Some(proto::NumberValue::AsInt(-4)),
+        };
+        let histogram = proto::HistogramDataPoint {
+            attributes,
+            start_time_unix_nano: 1,
+            time_unix_nano: 2,
+            count: 1,
+            sum: Some(2.0),
+            bucket_counts: vec![1, 0],
+            explicit_bounds: vec![2.0],
+            min: Some(2.0),
+            max: Some(2.0),
+        };
+        assert_eq!(
+            number.encode_to_vec(),
+            [
+                17, 1, 0, 0, 0, 0, 0, 0, 0, 25, 2, 0, 0, 0, 0, 0, 0, 0, 49, 252, 255, 255, 255,
+                255, 255, 255, 255, 58, 11, 10, 4, 107, 105, 110, 100, 18, 3, 10, 1, 120,
+            ]
+        );
+        assert_eq!(
+            histogram.encode_to_vec(),
+            [
+                17, 1, 0, 0, 0, 0, 0, 0, 0, 25, 2, 0, 0, 0, 0, 0, 0, 0, 33, 1, 0, 0, 0, 0, 0, 0, 0,
+                41, 0, 0, 0, 0, 0, 0, 0, 64, 50, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 58, 8, 0, 0, 0, 0, 0, 0, 0, 64, 74, 11, 10, 4, 107, 105, 110, 100, 18, 3, 10, 1,
+                120, 89, 0, 0, 0, 0, 0, 0, 0, 64, 97, 0, 0, 0, 0, 0, 0, 0, 64,
+            ]
+        );
+    }
+
+    #[test]
+    fn compound_aggregation_uses_separate_attributes() {
+        let aggregation = Arc::from("kind|fixture,outcome|finished");
+        let attrs = aggregation_attrs(Some(&aggregation));
+        assert_eq!(attrs.len(), 2);
+        for (attr, (key, value)) in attrs
+            .iter()
+            .zip([("kind", "fixture"), ("outcome", "finished")])
+        {
+            assert_eq!(attr.key, key);
+            assert!(matches!(
+                &attr.value.as_ref().unwrap().value,
+                Some(proto::AnyValueData::StringValue(text)) if text == value
+            ));
+        }
     }
 }
