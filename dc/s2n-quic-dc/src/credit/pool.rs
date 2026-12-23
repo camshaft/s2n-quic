@@ -389,6 +389,13 @@ impl Pool {
         self.available.load(Ordering::Relaxed)
     }
 
+    /// Cumulative credit requested by parked waiters, once all have been granted or reaped.
+    pub fn settled_parked_demand(&self) -> Option<u64> {
+        let paid = self.published_paid_demand.load(Ordering::Relaxed);
+        let parked = self.parked_demand.load(Ordering::Acquire);
+        (paid == parked).then_some(parked)
+    }
+
     /// Per-request acquire ceiling for `priority` (the normalized `max_single_acquire`). Callers
     /// use this to bound speculative sizing — e.g. the reader caps its window-growth ratio so a
     /// grown window can never exceed what a single acquire could satisfy.

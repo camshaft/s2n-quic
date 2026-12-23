@@ -218,6 +218,7 @@ fn fast_path_exhaustion_parks() {
     let drain_slot = alloc_test_slot();
     let r = unsafe { h.poll_acquire(drain_slot, 20, Priority::Medium, &drain_waker) };
     assert_eq!(r, Poll::Ready(20));
+    assert_eq!(h.pool.settled_parked_demand(), Some(0));
 
     let counter = Arc::new(WakeCounter::default());
     let waker = Waker::from(counter.clone());
@@ -228,11 +229,15 @@ fn fast_path_exhaustion_parks() {
     // The subtraction stays in place: 0 - 20 = -20, recorded as parked_demand.
     assert_eq!(h.pool.debug_available(), -20);
     assert_eq!(h.pool.debug_parked_demand(), 20);
+    assert_eq!(h.pool.settled_parked_demand(), None);
+    h.distribute();
+    assert_eq!(h.pool.settled_parked_demand(), None);
 
     // Returning the bytes lets the distributor grant the full 20.
     h.release(20);
     h.distribute();
     assert_eq!(counter.wakeups(), 1);
+    assert_eq!(h.pool.settled_parked_demand(), Some(20));
 
     let slot_ref = unsafe { &*slot.as_ptr() };
     assert_eq!(slot_ref.poll_granted(), GrantResult::Granted(20));
